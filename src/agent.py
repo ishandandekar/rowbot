@@ -1,13 +1,15 @@
-from dataclasses import asdict
-from pathlib import Path
 import asyncio
+import os
 import random
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 from catppuccin.extras.rich_ctp import mocha
 from pydantic import EmailStr
 from pydantic_ai import (
     Agent,
+    DeferredToolRequests,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
@@ -20,23 +22,25 @@ from pydantic_ai import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolReturnPart,
-    AgentRunResult,
-    DeferredToolRequests,
-    DeferredToolResults,
+    ConversationTypeAdapter,
 )
 from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_harness import Planning, AskUser
+from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness import AskUser, Planning
 from pydantic_ai_harness.ask_user import (
     AskUserAnswer,
     AskUserRequest,
-    AskUserResponse,
     AskUserRequestedEvent,
+    AskUserResponse,
 )
+from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.compaction import ReportContextUsage
-from pydantic_ai_harness.subagents import DynamicAgents, SubAgents
+from pydantic_ai_harness.docker_container import DockerContainer, DockerContainerBackend
+from pydantic_ai_harness.file_system import DirectoryCreatedEvent, FileWrittenEvent
 from rich.console import Console
 from rich.status import Status
 from rich.style import Style
@@ -91,33 +95,113 @@ model = OllamaModel(
     provider=OllamaProvider(base_url="http://localhost:11434/v1"),
     settings=ModelSettings(max_tokens=14000),
 )
+# Dedicated host directory mounted into the container as /workspace, so files
+# the agent creates are visible outside the sandbox too.
+SANDBOX_DIR = Path(__file__).resolve().parent.parent / "sandbox"
+SANDBOX_DIR.mkdir(exist_ok=True)
+
+# Built from docker/Dockerfile: python + uv + pandas/openpyxl/duckdb.
+SANDBOX_IMAGE = "rowbot-sandbox:latest"
+
+docker_args = [
+    "--volume",
+    f"{SANDBOX_DIR}:/workspace",
+    "--user",
+    f"{os.getuid()}:{os.getgid()}",
+    "--memory",
+    "2g",
+    "--cpus",
+    "2",
+]
+
+container_backend = DockerContainerBackend(
+    image=SANDBOX_IMAGE,
+    docker_args=docker_args,
+    # As a non-root user the image's HOME (/root) isn't writable, so pip's
+    # user installs would fail; point HOME at a writable scratch dir.
+    env={"HOME": "/tmp"},
+    allow_internet_access=True,
+)
+container = DockerContainer(
+    image=SANDBOX_IMAGE,
+    docker_args=docker_args,
+    env={"HOME": "/tmp"},
+    allow_internet_access=True,
+)
+# Handle on the same container the run uses, for listing files while it works.
+workspace = Workspace(container_backend)
 
 agent = Agent(
-    "groq:qwen/qwen3.8-27b",
+    # "groq:qwen/qwen3.8-27b",
+    "openrouter:liquid/lfm-3-1.7b:free",
     name="rowbot",
     output_type=[str, DeferredToolRequests],
     system_prompt="You are Rowbot, a helpful assistant.",
     tools=[get_emails],
     capabilities=[
-        # DockerSandbox(image="python:3.13-slim"),
-        SubAgents(
-            include_self=True,
-            dynamic_agents=DynamicAgents(max_agents=3),
-            # task_control=TaskControl(auto_background_after=15),
-        ),
+        # SubAgents(
+        #     include_self=True,
+        #     dynamic_agents=DynamicAgents(max_agents=3),
+        #     # task_control=TaskControl(auto_background_after=15),
+        # ),
         Instrumentation(),
         Planning(),
         ReportContextUsage(context_window=model.settings["max_tokens"]),  # ty:ignore[not-subscriptable]
         AskUser(answerer=None),
+        Coder(),
+        container,
+    ],
+    toolsets=[
+        MCPToolset(
+            "https://financialmodelingprep.com/mcp",
+            headers={"X-API-KEY": os.environ["FMP_API_KEY"]},
+        )
     ],
     retries=10,
 )
 
 
+IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", ".pydantic-ai-harness"}
+MUTATING_TOOLS = {"write_file", "edit_file", "create_directory", "run_command", "shell"}
+
+
+async def snapshot(ws: Workspace) -> dict[str, int | None]:
+    """Map every file in the workspace (relative path -> size)."""
+    files: dict[str, int | None] = {}
+    working_dir = await ws.working_dir()
+
+    async def walk(path: str) -> None:
+        for entry in await ws.list_dir(path):
+            if entry.name in IGNORED_DIRS:
+                continue
+            if entry.is_dir:
+                await walk(entry.path)
+            else:
+                files[ws.paths.relpath(entry.path, working_dir)] = entry.size
+
+    await walk(".")
+    return files
+
+
+def report_changes(
+    console: Console,
+    previous: dict[str, int | None],
+    current: dict[str, int | None],
+) -> None:
+    for path in sorted(current.keys() - previous.keys()):
+        console.print(f"[green]+[/green] [yellow]{path}[/yellow]")
+    for path in sorted(previous.keys() - current.keys()):
+        console.print(f"[red]-[/red] [yellow]{path}[/yellow]")
+    for path in sorted(current.keys() & previous.keys()):
+        if current[path] != previous[path]:
+            console.print(f"[cyan]~[/cyan] [yellow]{path}[/yellow]")
+
+
 async def print_to_console():
     console = Console(log_path=True, log_time=False, theme=mocha)
     async with agent.run_stream_events(
-        user_prompt="Hi, can you get my emails. My email-ids are `suckdeeznuts@gobble.com and salimseekhkebab@heaven.com You have complete access to my emails. Make a plan first"
+        user_prompt="Hi, can you get my emails. My email-ids are `suckdeeznuts@gobble.com and salimseekhkebab@heaven.com You have complete access to my emails. Make a plan first",
+        workspace=container_backend,
     ) as events:
         async for event in events:
             console.print(event)
@@ -128,8 +212,11 @@ async def stream_events_trial(console):
     text_answer_console_style = Style(color="#cba6f7")
     spinner_registry: dict[str, Status] = {}
     async with agent.run_stream_events(
-        "Use the ask user tool to ask me multiple choice questions. Make only two questions"
+        "Create an excel file in the sandbox and add some fake data in it.",
+        workspace=container_backend,
     ) as events:
+        # Baseline of the mounted sandbox dir, so we only show changes the agent makes.
+        previous = await snapshot(workspace)
         async for event in events:
             if isinstance(event, AskUserRequestedEvent):
                 request = event.request
@@ -182,9 +269,28 @@ async def stream_events_trial(console):
                         f"[green]✓[/green] [yellow]{part.tool_name} => "
                         + f"{part.content if len(str(part.content)) < 20 else str(part.content)[:17] + '...'}[/yellow]"
                     )
+                    # Shell-created files don't emit FileSystem events, so compare snapshots.
+                    if part.tool_name in MUTATING_TOOLS:
+                        current = await snapshot(workspace)
+                        report_changes(console, previous, current)
+                        previous = current
+            elif isinstance(event, FileWrittenEvent):
+                console.print(f"[green]+[/green] [yellow]{event.path}[/yellow]")
+            elif isinstance(event, DirectoryCreatedEvent):
+                console.print(f"[blue]dir[/blue] [yellow]{event.path}[/yellow]")
             else:
                 console.print(event)
-        # print(result)
+
+        # Final contents of the sandbox, plus how to poke at it by hand.
+        final = await snapshot(workspace)
+        console.print("\n[bold]files in the sandbox:[/bold]")
+        for path, size in sorted(final.items()):
+            console.print(f"  {path}  ({size or 0} B)")
+        if (ref := container_backend.ref) is not None:
+            console.print(f"\n[bold]container:[/bold] {ref.id}")
+            console.print(
+                f"[dim]inspect with: docker exec -it {ref.id} sh -c 'find /workspace -type f'[/dim]"
+            )
 
 
 if __name__ == "__main__":
@@ -198,13 +304,13 @@ if __name__ == "__main__":
     prompt2 = "Show me an example about creating a plan, updating status, completing a task and also removing a task"
     # asyncio.run(print_to_console())
     console = Console(log_path=True, log_time=False, theme=mocha)
-    asyncio.run(stream_events_trial(console=console))
+    # asyncio.run(stream_events_trial(console=console))
     # from pydantic_ai import ConversationTypeAdapter
     #
-    # conversation_data = (
-    #     Path.cwd() / "conversations/01a1f87c-1555-724d-a7a5-b730a9b47b38.json"
-    # ).read_bytes()
-    # _conversation = ConversationTypeAdapter.validate_json(conversation_data)
-    # console.print(_conversation.usage)
-    # for message in _conversation.messages:
-    #     console.print(message)
+    conversation_data = (
+        Path.cwd() / "conversations/01a218dc-aa79-7658-b191-5fbcff189988.json"
+    ).read_bytes()
+    _conversation = ConversationTypeAdapter.validate_json(conversation_data)
+    console.print(_conversation.usage)
+    for message in _conversation.messages:
+        console.print(message)

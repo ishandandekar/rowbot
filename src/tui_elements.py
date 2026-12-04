@@ -1,33 +1,36 @@
-from pydantic_ai_harness.filesystem import DirectoryListedEvent
-from pydantic_ai_harness.ask_user import (
-    AskUserAnswer,
-    AskUserResponse,
-    AskUserRequest,
-    check_response,
-)
 import asyncio
+import pathlib
 import time
 from typing import TypedDict
 
+from pydantic_ai_harness.ask_user import (
+    AskUserAnswer,
+    AskUserRequest,
+    AskUserResponse,
+    check_response,
+)
 from pydantic_ai_harness.planning import PlanItem as HarnessPlanItem
 from pydantic_ai_harness.planning import TaskStatus
 from rich.columns import Columns
 from rich.console import Group
+from rich.filesize import decimal
+from rich.markup import escape
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.text import Text
+from rich.tree import Tree
 from textual import on
 from textual.app import ComposeResult
-from textual.containers import Vertical, VerticalGroup, Horizontal
+from textual.containers import Horizontal, Vertical, VerticalGroup
 from textual.widgets import (
+    Button,
+    Checkbox,
+    Input,
+    RadioButton,
+    RadioSet,
     Static,
     TabbedContent,
     TabPane,
-    Checkbox,
-    RadioSet,
-    RadioButton,
-    Input,
-    Button,
 )
 
 from src.palette import GREEN, MAUVE, RED, SUBTEXT0, SUBTEXT1, TEAL, YELLOW
@@ -543,3 +546,32 @@ class AskUserWidget(Vertical):
     @on(Button.Pressed, "#ask-user-cancel")
     def action_cancel(self) -> None:
         self.cancel()
+
+
+def walk_directory(directory: pathlib.Path, tree: Tree) -> None:
+    """Recursively build a Tree with directory contents."""
+    # Sort dirs first then by filename
+    paths = sorted(
+        pathlib.Path(directory).iterdir(),
+        key=lambda path: (path.is_file(), path.name.lower()),
+    )
+    for path in paths:
+        # Remove hidden files
+        if path.name.startswith(".") or "pycache" in path.name:
+            continue
+        if path.is_dir():
+            style = "dim" if path.name.startswith("__") else ""
+            branch = tree.add(
+                f"[bold magenta]📂 [link file://{path}]{escape(path.name)}",
+                style=style,
+                guide_style=style,
+            )
+            walk_directory(path, branch)
+        else:
+            text_filename = Text(path.name, "green")
+            text_filename.highlight_regex(r"\..*$", "bold red")
+            text_filename.stylize(f"link file://{path}")
+            file_size = path.stat().st_size
+            text_filename.append(f" ({decimal(file_size)})", "blue")
+            icon = " " if path.suffix in (".xlsx", ".xlsb") else ""
+            tree.add(Text(icon) + text_filename)

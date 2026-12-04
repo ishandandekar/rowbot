@@ -1,23 +1,20 @@
-from pydantic_ai_harness.ask_user import (
-    TOOL_NAME,
-    AskUserRequest,
-    AskUserResponse,
-    ask_user_result,
-)
-from textual.widgets.option_list import Option
-from textual.fuzzy import Matcher
-import httpx
 import asyncio
 from itertools import count
 from pathlib import Path
 from typing import ClassVar
 
+import httpx
 import logfire
 from pydantic_ai import (
+    AgentRunResult,
     AgentRunResultEvent,
     ConversationTypeAdapter,
+    DeferredToolRequests,
+    DeferredToolResults,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelRequest,
+    ModelResponse,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
@@ -27,14 +24,19 @@ from pydantic_ai import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolReturnPart,
-    ModelRequest,
     UserPromptPart,
-    ModelResponse,
-    AgentRunResult,
-    DeferredToolRequests,
-    DeferredToolResults,
+)
+from pydantic_ai_harness.ask_user import (
+    TOOL_NAME,
+    AskUserRequest,
+    AskUserResponse,
+    ask_user_result,
 )
 from pydantic_ai_harness.compaction import ContextUsageMeasuredEvent
+from pydantic_ai_harness.file_system import (
+    DirectoryCreatedEvent,
+    FileWrittenEvent,
+)
 from pydantic_ai_harness.planning import (
     PlanCompletedEvent,
     PlanCreatedEvent,
@@ -42,25 +44,31 @@ from pydantic_ai_harness.planning import (
     PlanStatusChangedEvent,
     PlanUpdatedEvent,
 )
-from pydantic_ai_harness.subagents import (
+from pydantic_ai_harness.sub_agents import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
 )
 from rich.panel import Panel
 from rich.text import Text
+from rich.tree import Tree
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.fuzzy import Matcher
 from textual.theme import Theme
 from textual.widgets import (
+    Collapsible,
     Footer,
     Header,
     Input,
     Label,
     Markdown,
     OptionList,
+    Static,
 )
+from textual.widgets.option_list import Option
 
+from src.agent import SANDBOX_DIR
 from src.agent import agent as _agent
 from src.palette import (
     BASE,
@@ -89,7 +97,7 @@ from src.palette import (
     TEXT,
     YELLOW,
 )
-from src.tui_elements import TaskWidget, ToolWidget, AskUserWidget
+from src.tui_elements import AskUserWidget, TaskWidget, ToolWidget, walk_directory
 
 BOX_COUNTER = count(start=1)
 TOOLS_NOT_TO_SHOW = [
@@ -102,7 +110,13 @@ TOOLS_NOT_TO_SHOW = [
     "create_agent",
     "delegate_task",
     "ask_user_question",
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "run_command",
+    "shell",
 ]
+FILE_TOUCHING_TOOLS = {"write_file", "edit_file", "create_directory", "run_command", "shell"}
 CONVERSATIONS_DIR = Path.cwd() / "conversations"
 CONVERSATIONS_DIR.mkdir(exist_ok=True)
 SLASH_COMMANDS = [
@@ -288,11 +302,21 @@ class RowbotTuiApp(App):
             yield Horizontal(id="plan-container")
             yield Label(id="context-length")
             yield OptionList(id="commands-popup")
+            yield Collapsible(Static("", id="file-tree"), title="Workspace")
             with Horizontal(id="input-row"):
                 yield Input(
                     placeholder="Enter your message...", id="message_input"
                 ).focus()
         yield Footer()
+
+    def _refresh_file_tree(self) -> None:
+        """Rebuild the Workspace tree from the host sandbox dir."""
+        filetree = Tree(
+            f"📂 [link file://{SANDBOX_DIR}]{SANDBOX_DIR}",
+            guide_style="bold bright_blue",
+        )
+        walk_directory(SANDBOX_DIR, filetree)
+        self.query_one("#file-tree", Static).update(filetree)
 
     async def on_input_changed(self, event: Input.Changed):
         popup = self.query_one("#commands-popup", OptionList)
@@ -422,14 +446,12 @@ class RowbotTuiApp(App):
         if text.startswith("/"):
             parts = text.split(maxsplit=1)
             cmd = parts[0].lower()
-            arg = parts[1] if len(parts) > 1 else ""
+            parts[1] if len(parts) > 1 else ""
             await self._execute_slash_command(cmd)
             self.query_one("#message_input", Input).clear()
         else:
             if self._pending_ask_user:
-                self.notify(
-                    "Answer the assistant's question first", severity="warning"
-                )
+                self.notify("Answer the assistant's question first", severity="warning")
                 return
             self.run_worker(
                 self.process_conversation(),
@@ -508,6 +530,7 @@ class RowbotTuiApp(App):
         self._task_widget = None
 
         conversation.anchor()
+        self._refresh_file_tree()
 
         blocks: dict[int, Markdown] = {}
         tool_registry: dict[str, ToolWidget] = {}
@@ -573,6 +596,12 @@ class RowbotTuiApp(App):
                                 padding=(0, 1),
                             )
                         )
+                    if (
+                        isinstance(part, ToolReturnPart)
+                        and part.tool_name in FILE_TOUCHING_TOOLS
+                    ):
+                        # Shell commands create files without emitting FileSystem events.
+                        self._refresh_file_tree()
                 if isinstance(event, PlanCreatedEvent):
                     if self._task_widget is None or self._task_widget.parent is None:
                         self._task_widget = TaskWidget()
@@ -623,7 +652,11 @@ class RowbotTuiApp(App):
                             style=f"bold italic {YELLOW}",
                         )
                     )
+                if isinstance(event, (DirectoryCreatedEvent, FileWrittenEvent)):
+                    self._refresh_file_tree()
+
                 if isinstance(event, AgentRunResultEvent):
+                    self._refresh_file_tree()
                     self._conversation = event.result.conversation
                     if self._latest_conversation_path is None:
                         self._latest_conversation_path = (
