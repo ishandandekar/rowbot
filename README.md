@@ -5,11 +5,11 @@ bot: agent
 
 WIP
 
-![rowbot latest vdeo](./assets/rowbot.mp4)
+![rowbot latest video](./assets/rowbot.png)
 
 **TODOS**:
 
-- [ ] Steering and cancelling a run
+- [x] Steering and cancelling a run
 - [ ] Rendering skills
 - [ ] Adding tools
 - [ ] A better llm, or take in via CLI args

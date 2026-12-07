@@ -6,8 +6,7 @@ from typing import ClassVar
 import httpx
 import logfire
 from pydantic_ai import (
-    AgentRunResult,
-    AgentRunResultEvent,
+    CancellationToken,
     ConversationTypeAdapter,
     DeferredToolRequests,
     DeferredToolResults,
@@ -18,6 +17,7 @@ from pydantic_ai import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RunContext,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -26,6 +26,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.exceptions import RunCancelled, UserError
 from pydantic_ai_harness.ask_user import (
     TOOL_NAME,
     AskUserRequest,
@@ -116,7 +117,13 @@ TOOLS_NOT_TO_SHOW = [
     "run_command",
     "shell",
 ]
-FILE_TOUCHING_TOOLS = {"write_file", "edit_file", "create_directory", "run_command", "shell"}
+FILE_TOUCHING_TOOLS = {
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "run_command",
+    "shell",
+}
 CONVERSATIONS_DIR = Path.cwd() / "conversations"
 CONVERSATIONS_DIR.mkdir(exist_ok=True)
 SLASH_COMMANDS = [
@@ -124,6 +131,7 @@ SLASH_COMMANDS = [
     ("/new", "Start a new session"),
     ("/save", "Save current session history"),
     ("/quit", "Quit application"),
+    ("/stop", "Stop the current agent run"),
 ]
 
 catppuccin_mocha = Theme(
@@ -218,6 +226,10 @@ class RowbotTuiApp(App):
         self.theme = "catppuccin-mocha"
         self._pending_ask_user: dict[str, AskUserRequest] = {}
         self._ask_user_widget: AskUserWidget | None = None
+        self._current_agent_run_context: RunContext | None = None
+        self._current_cancellation: CancellationToken | None = None
+        self._current_agent_active: bool = False
+        self._pending_steers: list[str] = []
 
     def on_mount(self):
         self._latest_conversation_path = max(
@@ -380,41 +392,93 @@ class RowbotTuiApp(App):
         popup.remove_class("visible")
         prompt.focus()
 
+    def _save_conversation(self) -> None:
+        if not self._conversation:
+            return
+        if self._latest_conversation_path is None:
+            self._latest_conversation_path = (
+                CONVERSATIONS_DIR / f"{self._conversation.conversation_id}.json"
+            )
+        conversation_data = ConversationTypeAdapter.dump_json(
+            self._conversation, indent=4, ensure_ascii=True
+        )
+        self._latest_conversation_path.write_bytes(conversation_data)
+
+    async def mount_user_message(self, user_message: str) -> None:
+        conversation = self.query_one("#conversation", VerticalScroll)
+        await conversation.mount(
+            Horizontal(
+                Markdown(user_message, classes="bubble user"),
+                classes="message-row user",
+            )
+        )
+        conversation.anchor()
+
+    def _steer(self, user_message: str) -> None:
+        if self._current_agent_run_context is not None:
+            try:
+                self._current_agent_run_context.enqueue(user_message)
+                return
+            except UserError:
+                self._current_agent_run_context = None
+        self._pending_steers.append(user_message)
+
+    def _start_turn(self, user_message: str) -> None:
+        self._current_agent_active = True
+        self.run_worker(
+            self.process_conversation(user_message),
+            group="conversation",
+            exclusive=True,
+            exit_on_error=False,
+        )
+
+    def _request_stop(self) -> None:
+        if self._current_cancellation is not None:
+            self._current_cancellation.cancel()
+            self._pending_steers.clear()
+            return
+        if self._current_agent_active:
+            if self._ask_user_widget is not None:
+                self._ask_user_widget.cancel()
+
+            self.workers.cancel_group(self, "conversation")
+            self._current_agent_active = False
+            self._pending_steers.clear()
+            self.notify("Agent run stopped", severity="warning")
+            return
+        self.notify("No active agent run", severity="information")
+
+    def action_interrupt(self):
+        self._request_stop()
+
     async def _execute_slash_command(self, command: str):
         if command == "/new":
+            if self._current_cancellation is not None:
+                self._current_cancellation.cancel()
             if self._ask_user_widget is not None:
                 self._ask_user_widget.cancel()
             self.workers.cancel_group(self, "conversation")
+            self._current_agent_active = False
+            self._pending_steers.clear()
+            self._current_agent_run_context = None
+            self._current_cancellation = None
             self._pending_ask_user = {}
             ask_user_container = self.query_one("#ask_user_container", Horizontal)
             ask_user_container.remove_class("visible")
             message_input = self.query_one("#message_input", Input)
             message_input.disabled = False
-            if self._conversation:
-                if self._latest_conversation_path is None:
-                    self._latest_conversation_path = (
-                        CONVERSATIONS_DIR / f"{self._conversation.conversation_id}.json"
-                    )
-                conversation_data = ConversationTypeAdapter.dump_json(
-                    self._conversation, indent=4, ensure_ascii=True
-                )
-                self._latest_conversation_path.write_bytes(conversation_data)
+
+            self._save_conversation()
+
             conversation_container = self.query_one("#conversation", VerticalScroll)
             await conversation_container.remove_children()
             self._latest_conversation_path = None
             self._conversation = None
-
         elif command == "/quit":
-            if self._conversation:
-                if self._latest_conversation_path is None:
-                    self._latest_conversation_path = (
-                        CONVERSATIONS_DIR / f"{self._conversation.conversation_id}.json"
-                    )
-                conversation_data = ConversationTypeAdapter.dump_json(
-                    self._conversation, indent=4, ensure_ascii=True
-                )
-                self._latest_conversation_path.write_bytes(conversation_data)
+            self._save_conversation()
             await self.action_quit()
+        elif command == "/stop":
+            self._request_stop()
 
     async def ask_question_to_user(self, request: AskUserRequest) -> AskUserResponse:
         container = self.query_one("#ask_user_container", Horizontal)
@@ -443,6 +507,7 @@ class RowbotTuiApp(App):
         if not text:
             return
         self.query_one("#commands-popup", OptionList).remove_class("visible")
+
         if text.startswith("/"):
             parts = text.split(maxsplit=1)
             cmd = parts[0].lower()
@@ -453,31 +518,23 @@ class RowbotTuiApp(App):
             if self._pending_ask_user:
                 self.notify("Answer the assistant's question first", severity="warning")
                 return
-            self.run_worker(
-                self.process_conversation(),
-                group="conversation",
-                exclusive=True,
-                exit_on_error=False,
-            )
+        event.input.clear()
+        await self.mount_user_message(text)
+        if self._current_agent_active:
+            self._steer(text)
+        else:
+            self._start_turn(text)
 
-    async def process_conversation(self) -> None:
-        message_input = self.query_one("#message_input", Input)
-        user_message = message_input.value.strip()
-        if not user_message:
-            return
-
-        message_input.value = ""
-
-        conversation = self.query_one("#conversation", VerticalScroll)
-        await conversation.mount(
-            Horizontal(
-                Markdown(user_message, classes="bubble user"),
-                classes="message-row user",
-            )
-        )
-        conversation.anchor()
-
-        await self._run_conversation_turns(user_prompt=user_message)
+    async def process_conversation(self, user_message: str) -> None:
+        try:
+            await self._run_conversation_turns(user_prompt=user_message)
+            while self._pending_steers:
+                await self._run_conversation_turns(
+                    user_prompt=self._pending_steers.pop(0)
+                )
+        finally:
+            self._pending_steers.clear()
+            self._current_agent_active = False
 
     async def _run_conversation_turns(
         self,
@@ -532,14 +589,21 @@ class RowbotTuiApp(App):
         conversation.anchor()
         self._refresh_file_tree()
 
-        blocks: dict[int, Markdown] = {}
         tool_registry: dict[str, ToolWidget] = {}
         pending: dict[str, AskUserRequest] = {}
-        async with _agent.run_stream_events(
-            user_prompt=user_prompt,
-            conversation=agent_conversation,
-            deferred_tool_results=deferred_tool_results,
-        ) as events:
+        cancellation = CancellationToken()
+        self._current_cancellation = cancellation
+
+        async def handle_events(run_context: RunContext, events) -> None:
+            self._current_agent_run_context = run_context
+            while self._pending_steers:
+                try:
+                    run_context.enqueue(self._pending_steers[0])
+                except UserError:
+                    break
+                self._pending_steers.pop(0)
+            blocks: dict[int, Markdown] = {}
+
             async for event in events:
                 if isinstance(event, PartStartEvent):
                     part = event.part
@@ -655,31 +719,36 @@ class RowbotTuiApp(App):
                 if isinstance(event, (DirectoryCreatedEvent, FileWrittenEvent)):
                     self._refresh_file_tree()
 
-                if isinstance(event, AgentRunResultEvent):
-                    self._refresh_file_tree()
-                    self._conversation = event.result.conversation
-                    if self._latest_conversation_path is None:
-                        self._latest_conversation_path = (
-                            CONVERSATIONS_DIR
-                            / f"{self._conversation.conversation_id}.json"
-                        )
-                    conversation_data = ConversationTypeAdapter.dump_json(
-                        self._conversation, indent=4, ensure_ascii=True
-                    )
-                    self._latest_conversation_path.write_bytes(conversation_data)
-                    await self.action_bell()
-                    self.notify("conversation saved", severity="information")
-                    if isinstance(event.result, AgentRunResult) and isinstance(
-                        event.result.output, DeferredToolRequests
-                    ):
-                        pending = {
-                            call.tool_call_id: AskUserRequest.from_tool_call(call)
-                            for call in event.result.output.calls
-                            if call.tool_name == TOOL_NAME
-                        }
-
-        conversation.anchor()
-        await asyncio.to_thread(logfire.force_flush)
+        try:
+            result = await _agent.run(
+                user_prompt=user_prompt,
+                conversation=agent_conversation,
+                deferred_tool_results=deferred_tool_results,
+                event_stream_handler=handle_events,
+                cancellation_token=cancellation,
+            )
+        except RunCancelled as exc:
+            if exc.conversation is not None:
+                self._conversation = exc.conversation
+                self._save_conversation()
+            self.notify("Agent run stopped", severity="warning")
+            return {}
+        finally:
+            self._current_agent_run_context = None
+            self._current_cancellation = None
+            conversation.anchor()
+            await asyncio.to_thread(logfire.force_flush)
+        self._refresh_file_tree()
+        self._conversation = result.conversation
+        self._save_conversation()
+        await self.action_bell()
+        self.notify("Conversation saved", severity="information")
+        if isinstance(result.output, DeferredToolRequests):
+            pending = {
+                call.tool_call_id: AskUserRequest.from_tool_call(call)
+                for call in result.output.calls
+                if call.tool_name == TOOL_NAME
+            }
         return pending
 
 

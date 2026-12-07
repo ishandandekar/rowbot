@@ -9,6 +9,7 @@ from catppuccin.extras.rich_ctp import mocha
 from pydantic import EmailStr
 from pydantic_ai import (
     Agent,
+    ConversationTypeAdapter,
     DeferredToolRequests,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
@@ -22,7 +23,6 @@ from pydantic_ai import (
     ThinkingPartDelta,
     ToolCallPart,
     ToolReturnPart,
-    ConversationTypeAdapter,
 )
 from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.mcp import MCPToolset
